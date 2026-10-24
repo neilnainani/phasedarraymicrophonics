@@ -27,17 +27,20 @@ def baselines(data):
     P, M, B, T = data.shape
     db = data.features * DB_PER_LOG_POWER
     tr, pos = data.train_idx, data.positions
-    out = {"mean of train positions": [], "nearest train position": [], "linear interpolation": []}
+    # Neighbours used for interpolation: 2 on a line, 4 on a grid (one per side per varying axis).
+    k = min(len(tr), 2 * max(1, int((pos[tr].max(0).values - pos[tr].min(0).values > 1e-6).sum())))
+    out = {"mean of train positions": [], "nearest train position": [], f"interpolation ({k} nearest)": []}
     for v in data.val_idx:
         d = torch.cdist(pos[v].view(1, 3), pos[tr]).flatten()
         order = torch.argsort(d)
-        a, b = tr[order[0]], tr[order[1]]
-        wa = d[order[1]] / (d[order[0]] + d[order[1]])
+        nearest = tr[(d - d[order[0]]).abs() < 1e-4]      # all equally-near points, averaged
+        w = 1.0 / d[order[:k]].clamp(min=1e-9)
+        w = (w / w.sum()).view(-1, 1, 1)                  # inverse-distance weights (2 points = linear)
         for m in range(M):
             true = db[v, m]
             out["mean of train positions"].append(band_error_db(db[tr, m].mean(0), true))
-            out["nearest train position"].append(band_error_db(db[a, m], true))
-            out["linear interpolation"].append(band_error_db(wa * db[a, m] + (1 - wa) * db[b, m], true))
+            out["nearest train position"].append(band_error_db(db[nearest, m].mean(0), true))
+            out[f"interpolation ({k} nearest)"].append(band_error_db((w * db[tr[order[:k]], m]).sum(0), true))
     return {k: sum(v) / len(v) for k, v in out.items()}
 
 
@@ -74,7 +77,10 @@ def run(cfg, log=print):
 
     opt = torch.optim.AdamW(model.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=tc.lr, total_steps=tc.steps, pct_start=0.05)
-    best, t0 = float("inf"), time.time()
+    # The step count is fixed in config (chosen by cross-validation), and the final model is saved.
+    # Val error is only reported: picking the checkpoint by it would tune the model to the
+    # held-out points and make the reported number optimistic.
+    t0 = time.time()
     history = []
     for step in range(1, tc.steps + 1):
         pos, mic, ft, target = data.sample(tc.batch_points)
@@ -88,23 +94,19 @@ def run(cfg, log=print):
             train_err = evaluate(model, data, data.train_idx)
             val_err = evaluate(model, data, data.val_idx) if len(data.val_idx) else float("nan")
             history.append({"step": step, "loss": loss.item(), "train_err": train_err, "val_err": val_err})
-            mark = ""
-            score = val_err if len(data.val_idx) else train_err
-            if score < best:
-                best, mark = score, "  *saved"
-                torch.save({"model": model.state_dict(), "config": cfg.to_dict(),
-                            "norm": data.normalizer_state(), "step": step,
-                            "val_err": val_err, "baselines": base}, tc.checkpoint_file)
             log(f"step {step:5d}  loss {loss.item():.4f}  train err {train_err:5.2f} dB  "
-                f"val err {val_err:5.2f} dB  ({time.time() - t0:5.0f}s){mark}")
+                f"val err {val_err:5.2f} dB  ({time.time() - t0:5.0f}s)")
 
-    log(f"\nBest val err {best:.2f} dB  (checkpoint: {tc.checkpoint_file})")
+    torch.save({"model": model.state_dict(), "config": cfg.to_dict(),
+                "norm": data.normalizer_state(), "step": tc.steps,
+                "val_err": val_err, "baselines": base}, tc.checkpoint_file)
+    log(f"\nFinal val err {val_err:.2f} dB  (checkpoint: {tc.checkpoint_file})")
     if base:
         b = min(base.values())
-        verdict = "beats" if best < b else "does NOT beat"
+        verdict = "beats" if val_err < b else "does NOT beat"
         log(f"Network {verdict} the best baseline ({b:.2f} dB).")
     torch.save(history, os.path.join(os.path.dirname(tc.checkpoint_file), "train_history.pt"))
-    return best, base
+    return val_err, base
 
 
 def main():

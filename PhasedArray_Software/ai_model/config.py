@@ -38,10 +38,11 @@ class DataConfig:
     sweep_duration_s: float = 3.0
 
     # --- Usable band ---
-    # Measured impulse-response dynamic range per octave: 125 Hz 1 dB, 250 Hz 4 dB, 500 Hz 17 dB,
-    # 1 kHz 28 dB, 2-8 kHz 42-54 dB. Below ~500 Hz the sweep is buried under hum/noise; above
-    # ~9-10 kHz the recordings contain no sweep energy. Everything outside this band is noise.
-    band_lo_hz: float = 500.0
+    # Measured impulse-response peak-to-noise per octave, Oct 2026 session: 63 Hz 23 dB,
+    # 125 Hz 38 dB, 250 Hz 41 dB, 500 Hz 49 dB, 1-4 kHz 52-56 dB (the first run had only
+    # 1-4 dB below 500 Hz). Below ~100 Hz the sweep is noise-limited; above ~9-10 kHz the
+    # recordings contain no sweep energy. Everything outside this band is noise.
+    band_lo_hz: float = 100.0
     band_hi_hz: float = 7500.0
 
     # --- Impulse-response extraction ---
@@ -49,8 +50,8 @@ class DataConfig:
     onset_threshold_db: float = 20.0     # take onset = first point within 20 dB of the envelope peak
     onset_search_ms: float = 50.0
     pre_roll_ms: float = 5.0             # keep 5 ms before the onset so no mic's direct sound is cut
-    ir_length_s: float = 0.35            # decays ~20 dB per 125 ms (RT60 ~0.38 s above 1 kHz) and
-                                         # reaches the ~55 dB noise floor by ~0.35 s
+    ir_length_s: float = 0.35            # Oct 2026: RT60 ~0.35 s above 1 kHz, ~0.8 s at 125-250 Hz;
+                                         # each octave reaches its noise floor by 0.26-0.36 s (median)
 
     # --- Quality gates (validate_dataset.py) ---
     min_ir_pnr_db: float = 30.0          # all current takes measure ~40-60 dB
@@ -60,20 +61,22 @@ class DataConfig:
 @dataclass
 class ModelConfig:
     model_sr: int = 16000       # speech application + no energy above ~10 kHz in the data
-    # Target = log energy in 16 mel bands (500-7500 Hz) x 64 ms frames (6 frames per IR).
-    # Finer targets were measured to be unpredictable from position with this grid: raw 31 Hz x 8 ms
-    # STFT bins and 32 bands x 8 ms both vary randomly between points 0.1 m apart (interpolating
-    # neighbours did worse than the global mean). At 8-16 bands x 64 ms, interpolation starts to
-    # beat the mean, i.e. there is real spatial signal to learn.
+    # Target = log energy in 16 mel bands (100-7500 Hz) x 64 ms frames (6 frames per IR).
+    # Finer targets are not predictable from position: in a reverberant room the fine detail of
+    # an IR changes randomly within ~0.1 m. Re-checked on the Oct 2026 2-D grid (leave-one-out over
+    # interior points): at 16 bands x 16 ms, 4-neighbour interpolation does no better than the
+    # room average (1.79 vs 1.78 dB); at 16 bands x 64 ms it clearly does (1.14 vs 1.24 dB).
     n_fft: int = 2048           # 128 ms window
     hop: int = 1024             # 64 ms hop
     log_eps: float = 1e-10
     n_mels: int = 16
 
-    # Positional encoding / network size, chosen by a sweep on held-out positions (5 seeds each):
-    #   pos_freqs 0/1/2/3/4 -> 1.030/1.011/1.013/1.040/1.11 dB; smooth spatial prior wins.
-    #   hidden x layers 64x3 / 128x4 / 256x6 -> 1.05 / 1.02 / 1.01 dB; weight decay had no effect.
-    # 128x4 is as good as the larger net at ~1/7 the parameters. Revisit when the grid is 2-D/3-D.
+    # Positional encoding / network size, re-chosen on the Oct 2026 2-D grid by 5-fold
+    # cross-validation over the 10 interior non-test points (2 seeds each, 1500 steps):
+    #   pos_freqs 0/1/2/3/4 -> 1.079/1.071/1.061/1.108/1.102 dB; a smooth spatial prior still wins.
+    #   hidden x layers 64x3 / 128x4 / 256x6 -> 1.089 / 1.061 / 1.058 dB.
+    #   Baselines on the same folds: room average 1.228, nearest 1.180, 4-neighbour interp 1.138 dB.
+    # 128x4 matches the larger net at ~1/7 the parameters. (First run, 1-D line: same choices.)
     pos_freqs: int = 2
     # Encoding for the (band, time) query coordinates; 2^3 cycles resolves a 16x6 grid.
     tf_freqs: int = 4
@@ -88,10 +91,14 @@ class ModelConfig:
 @dataclass
 class TrainConfig:
     seed: int = 0
-    # Interpolation hold-out: every 5th Y position. Edge positions stay in training because
-    # the model cannot be expected to extrapolate from a 1-D line of 23 points.
-    val_positions: tuple = ((1.15, 0.4, 0.87), (1.15, 0.9, 0.87), (1.15, 1.4, 0.87), (1.15, 1.9, 0.87))
-    steps: int = 4000
+    # Interpolation hold-out: the 5 interior points marked "held out for validation" in
+    # MICRECORD/Oct2026Diagrams/fig2_grid_order.svg. Edge points stay in training because the
+    # model cannot be expected to extrapolate beyond the grid.
+    val_positions: tuple = ((0.65, 0.6, 0.0), (0.9, 0.85, 0.0), (1.15, 0.35, 0.0),
+                            (1.4, 0.85, 0.0), (1.65, 0.6, 0.0))
+    # Oct 2026 5-fold CV: 1500 steps beat 4000 for 128x4 (1.061 vs 1.086 dB) and 256x6
+    # (1.058 vs 1.102 dB): with 30 training points, longer training starts to memorize them.
+    steps: int = 1500
     batch_points: int = 16384   # (position, mic, freq, time) queries per step
     lr: float = 5e-4
     weight_decay: float = 1e-4
